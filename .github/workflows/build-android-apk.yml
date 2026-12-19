@@ -36,6 +36,12 @@ jobs:
         working-directory: mobile
         run: npx expo prebuild --platform android --clean
 
+      - name: Fix Kotlin version 1.9.25 for Compose Compiler 1.5.15
+        working-directory: mobile/android
+        run: |
+          echo "android.kotlinVersion=1.9.25" >> gradle.properties
+          sed -i 's/1\.9\.24/1.9.25/g' build.gradle || true
+
       - name: Build Android Release APK
         working-directory: mobile/android
         run: |
