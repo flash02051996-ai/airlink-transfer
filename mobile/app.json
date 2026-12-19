@@ -28,6 +28,14 @@
         {
           "cameraPermission": "Cho phép AirLink sử dụng camera để quét mã QR ghép nối."
         }
+      ],
+      [
+        "expo-media-library",
+        {
+          "photosPermission": "Cho phép AirLink truy cập Thư viện Ảnh & Video để máy tính duyệt và lấy file không dây giống 3uTools.",
+          "savePhotosPermission": "Cho phép AirLink lưu ảnh và video nhận từ máy tính vào Thư viện Ảnh.",
+          "isAccessMediaLocationEnabled": true
+        }
       ]
     ]
   }

@@ -14,6 +14,8 @@ import { StatusBar } from 'expo-status-bar';
 import { CameraView, useCameraPermissions } from 'expo-camera';
 import * as DocumentPicker from 'expo-document-picker';
 import * as ImagePicker from 'expo-image-picker';
+import * as MediaLibrary from 'expo-media-library';
+import * as ImageManipulator from 'expo-image-manipulator';
 import * as FileSystem from 'expo-file-system';
 import * as Sharing from 'expo-sharing';
 import * as Device from 'expo-device';
@@ -41,18 +43,21 @@ export default function App() {
   const [connectionMode, setConnectionMode] = useState(null); // null | 'LAN' | 'INTERNET'
   const [pcName, setPcName] = useState('');
   const [activeLanUrl, setActiveLanUrl] = useState('');
-  const [statusMsg, setStatusMsg] = useState('Quét mã QR trên App PC để quản lý và truyền file không dây.');
+  const [statusMsg, setStatusMsg] = useState('Quét mã QR trên App PC để kết nối — PC sẽ tự duyệt Thư viện Ảnh/Video của máy.');
   const [progress, setProgress] = useState(null);
 
   const [pcSharedFiles, setPcSharedFiles] = useState([]);
   const [receivedRemoteFiles, setReceivedRemoteFiles] = useState([]);
-  // Lưu danh mục ảnh/video đã đồng bộ lên giao diện 3uTools PC để PC chọn Export từ xa
   const [syncedCatalog, setSyncedCatalog] = useState([]);
+  const [libraryTotal, setLibraryTotal] = useState(0);
 
   const lanWsRef = useRef(null);
   const netWsRef = useRef(null);
   const syncedCatalogRef = useRef([]);
   const activeLanUrlRef = useRef('');
+  const libraryCursorRef = useRef(null);
+  const libraryHasMoreRef = useRef(false);
+  const loadingLibraryRef = useRef(false);
   const incomingChunksRef = useRef(new Map());
 
   const myDeviceName =
@@ -80,7 +85,7 @@ export default function App() {
       totalStorage = await FileSystem.getTotalDiskCapacityAsync();
       freeStorage = await FileSystem.getFreeDiskStorageAsync();
     } catch {
-      // ignore on unsupported platforms
+      // ignore
     }
     return {
       deviceName: myDeviceName,
@@ -93,6 +98,108 @@ export default function App() {
     };
   };
 
+  /**
+   * Tự động đọc Thư viện Ảnh & Video (Camera Roll) của iPhone giống 3uTools
+   * và gửi danh sách thumbnail lên App PC để PC tự chọn file kéo về!
+   */
+  const syncPhoneMediaLibrary = async ({ reset = true, wsOverride = null } = {}) => {
+    const ws = wsOverride || lanWsRef.current;
+    if (!ws || ws.readyState !== 1 || loadingLibraryRef.current) return;
+
+    loadingLibraryRef.current = true;
+    try {
+      const perm = await MediaLibrary.requestPermissionsAsync();
+      if (!perm.granted) {
+        setStatusMsg('Cần cấp quyền Thư viện Ảnh (Tất cả ảnh) để PC tự duyệt ảnh giống 3uTools.');
+        loadingLibraryRef.current = false;
+        return;
+      }
+
+      const afterCursor = reset ? undefined : libraryCursorRef.current || undefined;
+      if (!reset && !libraryHasMoreRef.current) {
+        loadingLibraryRef.current = false;
+        return;
+      }
+
+      setStatusMsg(reset ? 'Đang tự động nạp Thư viện Ảnh/Video lên PC...' : 'Đang tải thêm ảnh cũ hơn lên PC...');
+      const page = await MediaLibrary.getAssetsAsync({
+        first: 30,
+        after: afterCursor,
+        mediaType: [MediaLibrary.MediaType.photo, MediaLibrary.MediaType.video],
+        sortBy: [[MediaLibrary.SortBy.creationTime, false]]
+      });
+
+      libraryCursorRef.current = page.endCursor;
+      libraryHasMoreRef.current = page.hasNextPage;
+      setLibraryTotal(page.totalCount || page.assets.length);
+
+      const batchItems = [];
+      for (const asset of page.assets) {
+        let thumbBase64 = null;
+        let fileSize = 0;
+        let localUri = asset.uri;
+        try {
+          const info = await MediaLibrary.getAssetInfoAsync(asset.id);
+          localUri = info.localUri || asset.uri;
+          if (localUri) {
+            const fInfo = await FileSystem.getInfoAsync(localUri);
+            if (fInfo.exists && fInfo.size) fileSize = fInfo.size;
+          }
+          if (asset.mediaType === 'photo' && localUri) {
+            const resized = await ImageManipulator.manipulateAsync(
+              localUri,
+              [{ resize: { width: 220 } }],
+              { compress: 0.55, format: ImageManipulator.SaveFormat.JPEG, base64: true }
+            );
+            thumbBase64 = resized.base64 || null;
+          }
+        } catch {
+          // Bỏ qua thumbnail nếu ảnh HEIC/iCloud chưa tải cục bộ
+        }
+
+        batchItems.push({
+          id: `ml_${asset.id}`,
+          assetId: asset.id,
+          uri: localUri,
+          name: asset.filename || `IMG_${asset.id}.${asset.mediaType === 'video' ? 'mp4' : 'jpg'}`,
+          category: asset.mediaType === 'video' ? 'video' : 'photo',
+          size: fileSize,
+          mimeType: asset.mediaType === 'video' ? 'video/mp4' : 'image/jpeg',
+          thumbBase64
+        });
+      }
+
+      const nextList = reset ? batchItems : [...syncedCatalogRef.current, ...batchItems];
+      setSyncedCatalog(nextList);
+
+      if (ws.readyState === 1) {
+        ws.send(
+          JSON.stringify({
+            type: 'device-catalog',
+            append: !reset,
+            hasNextPage: page.hasNextPage,
+            totalCount: page.totalCount || nextList.length,
+            items: batchItems.map(({ id, name, category, size, thumbBase64 }) => ({
+              id,
+              name,
+              category,
+              size,
+              thumbBase64
+            }))
+          })
+        );
+      }
+
+      setStatusMsg(
+        `Đã mở Thư viện (${nextList.length}/${page.totalCount || nextList.length} mục) — Ngồi trên PC chọn file muốn lấy về!`
+      );
+    } catch (err) {
+      setStatusMsg(`Lỗi đọc thư viện: ${err.message}`);
+    } finally {
+      loadingLibraryRef.current = false;
+    }
+  };
+
   const disconnectAll = () => {
     lanWsRef.current?.close();
     netWsRef.current?.close();
@@ -102,16 +209,18 @@ export default function App() {
     setActiveLanUrl('');
     setPcName('');
     setPcSharedFiles([]);
+    setSyncedCatalog([]);
     setStatusMsg('Đã ngắt kết nối khỏi PC.');
   };
 
-  const connectLan = async (lanUrl, hostName) => {
+  const connectLan = async (lanUrl, hostName, isInternetTunnel = false) => {
     lanWsRef.current?.close();
-    setConnectionMode('LAN');
+    const modeLabel = isInternetTunnel ? '3G/4G/5G (Internet)' : 'LAN (Wi-Fi)';
+    setConnectionMode(isInternetTunnel ? 'INTERNET_DIRECT' : 'LAN');
     setActiveLanUrl(lanUrl);
     activeLanUrlRef.current = lanUrl;
     setPcName(hostName || 'AirLink PC');
-    setStatusMsg(`Đã kết nối Wi-Fi nội bộ (LAN) tới ${hostName || lanUrl}`);
+    setStatusMsg(`Đã kết nối ${modeLabel} tới ${hostName || lanUrl}`);
 
     const telemetry = await getDeviceTelemetry();
     const wsUrl = lanUrl.replace(/^http/, 'ws') + '/ws';
@@ -119,10 +228,9 @@ export default function App() {
     lanWsRef.current = ws;
 
     ws.onopen = () => {
-      ws.send(JSON.stringify({ type: 'hello', ...telemetry }));
-      if (syncedCatalogRef.current.length > 0) {
-        sendCatalogToPc(ws, syncedCatalogRef.current);
-      }
+      ws.send(JSON.stringify({ type: 'hello', ...telemetry, connectionMode: modeLabel }));
+      // Tự động nạp Thư viện Ảnh/Video của iPhone lên PC ngay khi kết nối (giống 3uTools!)
+      syncPhoneMediaLibrary({ reset: true, wsOverride: ws });
     };
 
     ws.onmessage = async (event) => {
@@ -131,24 +239,40 @@ export default function App() {
         if (msg.type === 'shared-files') {
           setPcSharedFiles(msg.files || []);
         } else if (msg.type === 'pc-import-notify' && msg.file) {
-          setStatusMsg(`PC vừa Import tệp mới: ${msg.file.name}`);
+          setStatusMsg(`PC vừa gửi tệp mới: ${msg.file.name}`);
         } else if (msg.type === 'request-catalog') {
-          sendCatalogToPc(ws, syncedCatalogRef.current);
+          await syncPhoneMediaLibrary({ reset: true, wsOverride: ws });
+        } else if (msg.type === 'request-more-catalog') {
+          await syncPhoneMediaLibrary({ reset: false, wsOverride: ws });
         } else if (msg.type === 'request-export' && Array.isArray(msg.itemIds)) {
-          // PC chọn nhiều ảnh/video trên giao diện 3uTools và bấm "Export về PC"
           const targets = syncedCatalogRef.current.filter((item) => msg.itemIds.includes(item.id));
           for (const item of targets) {
+            let uploadUri = item.uri;
+            // Lấy đường dẫn file gốc chất lượng đầy đủ từ iOS MediaLibrary
+            if (item.assetId) {
+              try {
+                const info = await MediaLibrary.getAssetInfoAsync(item.assetId);
+                if (info.localUri) uploadUri = info.localUri;
+              } catch {
+                // fallback item.uri
+              }
+            }
             await uploadFileOverLan({
               lanUrl: activeLanUrlRef.current,
-              fileUri: item.uri,
+              fileUri: uploadUri,
               fileName: item.name,
               mimeType: item.mimeType,
               deviceName: myDeviceName,
-              onProgress: (percent) => setProgress({ label: `Export → PC: ${item.name}`, percent })
+              onProgress: (percent) => {
+                setProgress({ label: `PC đang lấy: ${item.name}`, percent });
+                if (ws.readyState === 1) {
+                  ws.send(JSON.stringify({ type: 'export-progress', name: item.name, percent }));
+                }
+              }
             });
           }
           setProgress(null);
-          setStatusMsg(`Đã Export ${targets.length} mục theo yêu cầu từ PC!`);
+          setStatusMsg(`Đã gửi ${targets.length} file gốc theo yêu cầu từ PC!`);
         }
       } catch {
         // ignore
@@ -156,15 +280,16 @@ export default function App() {
     };
 
     ws.onclose = () => {
-      setStatusMsg('Kết nối LAN đã đóng.');
+      setStatusMsg('Kết nối tới PC đã đóng.');
     };
   };
 
-  const sendCatalogToPc = (ws, items) => {
+  const sendCatalogToPc = (ws, items, append = true) => {
     if (!ws || ws.readyState !== 1) return;
     ws.send(
       JSON.stringify({
         type: 'device-catalog',
+        append,
         items: items.map(({ id, name, category, size, thumbBase64 }) => ({
           id,
           name,
@@ -178,7 +303,7 @@ export default function App() {
 
   const connectInternetSignaling = (url, code) => {
     netWsRef.current?.close();
-    setStatusMsg('Đang kết nối qua Internet (Signaling Server)...');
+    setStatusMsg('Đang kết nối qua Signaling Server...');
 
     const ws = new WebSocket(url);
     netWsRef.current = ws;
@@ -210,7 +335,7 @@ export default function App() {
         const lanMatch = await probeLanUrls(msg.host?.lanUrls || []);
         if (lanMatch) {
           ws.close();
-          await connectLan(lanMatch.lanUrl, lanMatch.deviceName);
+          await connectLan(lanMatch.lanUrl, lanMatch.deviceName, false);
           return;
         }
         setConnectionMode('INTERNET');
@@ -271,14 +396,14 @@ export default function App() {
         setStatusMsg('Đang kiểm tra kết nối Wi-Fi nội bộ (LAN)...');
         const lanMatch = await probeLanUrls(parsed.lanUrls || []);
         if (lanMatch) {
-          await connectLan(lanMatch.lanUrl, lanMatch.deviceName);
+          await connectLan(lanMatch.lanUrl, lanMatch.deviceName, false);
           return;
         }
         if (parsed.publicUrl) {
           setStatusMsg('Đang kết nối qua 3G/4G/5G (Internet Tunnel)...');
           const pubMatch = await probeLanUrls([parsed.publicUrl]);
           if (pubMatch) {
-            await connectLan(pubMatch.lanUrl, pubMatch.deviceName);
+            await connectLan(pubMatch.lanUrl, pubMatch.deviceName, true);
             return;
           }
         }
@@ -289,9 +414,10 @@ export default function App() {
       }
     } catch {
       if (data.startsWith('http://') || data.startsWith('https://')) {
-        const lanMatch = await probeLanUrls([data]);
-        if (lanMatch) {
-          await connectLan(lanMatch.lanUrl, lanMatch.deviceName);
+        const isTunnel = data.startsWith('https://') || data.includes('trycloudflare.com');
+        const match = await probeLanUrls([data]);
+        if (match) {
+          await connectLan(match.lanUrl, match.deviceName, isTunnel);
           return;
         }
       }
@@ -308,34 +434,6 @@ export default function App() {
       }
     }
     setScanning(true);
-  };
-
-  // Chọn ảnh/video để đồng bộ lên lưới Ảnh của App PC (để PC duyệt và Export kiểu 3uTools)
-  const syncPhotosToPcBrowser = async () => {
-    const res = await ImagePicker.launchImageLibraryAsync({
-      mediaTypes: ['images', 'videos'],
-      allowsMultipleSelection: true,
-      quality: 0.35,
-      base64: true
-    });
-    if (res.canceled || !res.assets?.length) return;
-
-    const newItems = res.assets.map((asset, idx) => ({
-      id: `cat_${Date.now()}_${idx}`,
-      uri: asset.uri,
-      name: asset.fileName || `IMG_${Date.now()}_${idx}.${asset.type === 'video' ? 'mp4' : 'jpg'}`,
-      category: asset.type === 'video' ? 'video' : 'photo',
-      size: asset.fileSize || 0,
-      mimeType: asset.mimeType || (asset.type === 'video' ? 'video/mp4' : 'image/jpeg'),
-      thumbBase64: asset.type === 'image' ? asset.base64 || null : null
-    }));
-
-    const merged = [...newItems, ...syncedCatalog];
-    setSyncedCatalog(merged);
-    if (lanWsRef.current?.readyState === 1) {
-      sendCatalogToPc(lanWsRef.current, merged);
-      setStatusMsg(`Đã đồng bộ ${newItems.length} ảnh/video lên tab Photos của PC!`);
-    }
   };
 
   const syncDocumentsToPcBrowser = async () => {
@@ -355,22 +453,22 @@ export default function App() {
     const merged = [...newItems, ...syncedCatalog];
     setSyncedCatalog(merged);
     if (lanWsRef.current?.readyState === 1) {
-      sendCatalogToPc(lanWsRef.current, merged);
-      setStatusMsg(`Đã đồng bộ ${newItems.length} tài liệu lên tab Files của PC!`);
+      sendCatalogToPc(lanWsRef.current, newItems, true);
+      setStatusMsg(`Đã thêm ${newItems.length} tài liệu lên tab Files của PC!`);
     }
   };
 
   const sendSingleFile = async ({ uri, name, mimeType }) => {
     try {
       setProgress({ label: `Đang gửi ${name}`, percent: 0 });
-      if (connectionMode === 'LAN') {
+      if (connectionMode === 'LAN' || connectionMode === 'INTERNET_DIRECT') {
         await uploadFileOverLan({
           lanUrl: activeLanUrl,
           fileUri: uri,
           fileName: name,
           mimeType,
           deviceName: myDeviceName,
-          onProgress: (percent) => setProgress({ label: `LAN • ${name}`, percent })
+          onProgress: (percent) => setProgress({ label: `Gửi → PC: ${name}`, percent })
         });
       } else if (connectionMode === 'INTERNET') {
         await sendFileOverInternet({
@@ -419,6 +517,17 @@ export default function App() {
         onProgress: (percent) => setProgress({ label: `Đang tải ${file.name}`, percent })
       });
       setProgress(null);
+
+      // Nếu là ảnh/video thì tự lưu thẳng vào Thư viện Ảnh iPhone giống 3uTools!
+      if (file.category === 'photo' || file.category === 'video') {
+        const perm = await MediaLibrary.requestPermissionsAsync();
+        if (perm.granted) {
+          await MediaLibrary.saveToLibraryAsync(localUri);
+          Alert.alert('Đã lưu vào Thư viện Ảnh', `${file.name} đã được lưu thẳng vào Ảnh trên iPhone!`);
+          return;
+        }
+      }
+
       if (await Sharing.isAvailableAsync()) {
         await Sharing.shareAsync(localUri);
       } else {
@@ -451,14 +560,14 @@ export default function App() {
       <View style={styles.topHeader}>
         <View>
           <Text style={styles.title}>AirLink</Text>
-          <Text style={styles.subtitle}>Quản lý & truyền file không dây</Text>
+          <Text style={styles.subtitle}>Quản lý & truyền file iOS không dây</Text>
         </View>
         <View style={[styles.badge, connectionMode ? styles.badgeOnline : styles.badgeIdle]}>
           <Text style={styles.badgeText}>
             {connectionMode === 'LAN'
               ? 'Wi-Fi LAN'
-              : connectionMode === 'INTERNET'
-              ? 'Internet P2P'
+              : connectionMode === 'INTERNET_DIRECT' || connectionMode === 'INTERNET'
+              ? '3G/4G/5G'
               : 'Chưa kết nối'}
           </Text>
         </View>
@@ -509,23 +618,31 @@ export default function App() {
                 </TouchableOpacity>
               </View>
 
-              {connectionMode === 'LAN' && (
+              {(connectionMode === 'LAN' || connectionMode === 'INTERNET_DIRECT') && (
                 <View style={[styles.actionRow, { marginBottom: 10 }]}>
-                  <TouchableOpacity style={[styles.syncBtn, { flex: 1 }]} onPress={syncPhotosToPcBrowser}>
-                    <Text style={styles.btnText}>Đồng bộ Ảnh cho PC ({syncedCatalog.length})</Text>
+                  <TouchableOpacity
+                    style={[styles.syncBtn, { flex: 1 }]}
+                    onPress={() => syncPhoneMediaLibrary({ reset: true })}
+                  >
+                    <Text style={styles.btnText}>
+                      Thư viện Ảnh ({syncedCatalog.length}/{libraryTotal || syncedCatalog.length})
+                    </Text>
                   </TouchableOpacity>
-                  <TouchableOpacity style={[styles.syncBtn, { flex: 1, backgroundColor: '#0284c7' }]} onPress={syncDocumentsToPcBrowser}>
-                    <Text style={styles.btnText}>Đồng bộ Tệp cho PC</Text>
+                  <TouchableOpacity
+                    style={[styles.syncBtn, { flex: 1, backgroundColor: '#0284c7' }]}
+                    onPress={syncDocumentsToPcBrowser}
+                  >
+                    <Text style={styles.btnText}>+ Thêm Tệp cho PC</Text>
                   </TouchableOpacity>
                 </View>
               )}
 
               <View style={styles.actionRow}>
                 <TouchableOpacity style={[styles.primaryBtn, { flex: 1 }]} onPress={pickMediaAndSend}>
-                  <Text style={styles.btnText}>Xuất Ảnh / Video</Text>
+                  <Text style={styles.btnText}>Gửi Ảnh / Video</Text>
                 </TouchableOpacity>
                 <TouchableOpacity style={[styles.secondaryBtn, { flex: 1 }]} onPress={pickDocumentAndSend}>
-                  <Text style={styles.secondaryBtnText}>Xuất Tài liệu</Text>
+                  <Text style={styles.secondaryBtnText}>Gửi Tài liệu</Text>
                 </TouchableOpacity>
               </View>
 
@@ -543,10 +660,10 @@ export default function App() {
 
             <View style={[styles.card, { flex: 1 }]}>
               <Text style={styles.cardTitle}>
-                {connectionMode === 'LAN' ? 'Tệp PC nhập vào ĐT (Import)' : 'Tệp đã nhận qua Internet'}
+                Tệp PC nhập vào ĐT (Import)
               </Text>
               <FlatList
-                data={connectionMode === 'LAN' ? pcSharedFiles : receivedRemoteFiles}
+                data={connectionMode === 'INTERNET' ? receivedRemoteFiles : pcSharedFiles}
                 keyExtractor={(item) => item.id}
                 ListEmptyComponent={
                   <Text style={styles.muted}>Chưa có tệp nào được PC gửi sang.</Text>
@@ -562,9 +679,9 @@ export default function App() {
                     <TouchableOpacity
                       style={styles.downloadBtn}
                       onPress={() =>
-                        connectionMode === 'LAN'
-                          ? handleDownloadFromPc(item)
-                          : Sharing.shareAsync(item.uri)
+                        connectionMode === 'INTERNET'
+                          ? Sharing.shareAsync(item.uri)
+                          : handleDownloadFromPc(item)
                       }
                     >
                       <Text style={styles.downloadBtnText}>Tải & Lưu</Text>
@@ -627,8 +744,8 @@ const styles = StyleSheet.create({
     borderWidth: 1,
     borderColor: '#cbd5e1'
   },
-  btnText: { color: '#ffffff', fontWeight: '700', fontSize: 14 },
-  secondaryBtnText: { color: '#0f172a', fontWeight: '700', fontSize: 14 },
+  btnText: { color: '#ffffff', fontWeight: '700', fontSize: 13.5 },
+  secondaryBtnText: { color: '#0f172a', fontWeight: '700', fontSize: 13.5 },
   divider: { color: '#94a3b8', textAlign: 'center', marginVertical: 14, fontSize: 12 },
   input: {
     backgroundColor: '#f8fafc',
@@ -644,7 +761,7 @@ const styles = StyleSheet.create({
   actionRow: { flexDirection: 'row', gap: 10 },
   muted: { color: '#64748b', fontSize: 12.5 },
   progressTrack: { height: 6, backgroundColor: '#e2e8f0', borderRadius: 99, marginTop: 6, overflow: 'hidden' },
-  progressFill: { height: '100%', backgroundColor: '#16a34a' },
+  progressFill: { height: 100 + '%', backgroundColor: '#16a34a' },
   fileItem: {
     flexDirection: 'row',
     alignItems: 'center',
