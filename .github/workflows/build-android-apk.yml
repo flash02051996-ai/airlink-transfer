@@ -1,0 +1,58 @@
+name: Build Android APK (AirLink)
+
+on:
+  push:
+    branches: [ main, master ]
+    paths:
+      - 'mobile/**'
+      - '.github/workflows/build-android-apk.yml'
+  workflow_dispatch:
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+
+    steps:
+      - name: Checkout source code
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Setup Java 17 (Temurin)
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Install Mobile dependencies
+        working-directory: mobile
+        run: npm install --legacy-peer-deps
+
+      - name: Generate native Android Gradle project (Expo Prebuild)
+        working-directory: mobile
+        run: npx expo prebuild --platform android --clean
+
+      - name: Build Android Release APK
+        working-directory: mobile/android
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleRelease
+
+      - name: Copy APK to AirLink-Android.apk
+        working-directory: mobile/android
+        run: |
+          APK_PATH=$(find app/build/outputs/apk/release -name "*.apk" | head -n 1)
+          echo "Found APK: $APK_PATH"
+          cp "$APK_PATH" AirLink-Android.apk
+          ls -lh AirLink-Android.apk
+
+      - name: Upload AirLink-Android.apk artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: AirLink-Android-apk
+          path: mobile/android/AirLink-Android.apk
+          retention-days: 30
