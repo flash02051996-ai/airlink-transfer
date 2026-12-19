@@ -38,6 +38,7 @@ export async function uploadFileOverLan({ lanUrl, fileUri, fileName, mimeType, d
     {
       httpMethod: 'POST',
       uploadType: FileSystem.FileSystemUploadType.MULTIPART,
+      sessionType: FileSystem.FileSystemSessionType.BACKGROUND,
       fieldName: 'files',
       mimeType: mimeType || 'application/octet-stream',
       headers: {
@@ -68,7 +69,9 @@ export async function downloadFileOverLan({ lanUrl, fileId, fileName, onProgress
   const downloadResumable = FileSystem.createDownloadResumable(
     `${lanUrl}/api/download/${fileId}`,
     targetUri,
-    {},
+    {
+      sessionType: FileSystem.FileSystemSessionType.BACKGROUND
+    },
     (progress) => {
       if (progress.totalBytesExpectedToWrite > 0) {
         const pct = Math.round(
