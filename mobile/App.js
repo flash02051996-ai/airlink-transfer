@@ -490,7 +490,10 @@ export default function App() {
     const res = await ImagePicker.launchImageLibraryAsync({
       mediaTypes: ['images', 'videos'],
       allowsMultipleSelection: true,
-      quality: 1
+      quality: 1,
+      videoExportPreset: ImagePicker.VideoExportPreset.Passthrough,
+      preferredAssetRepresentationMode:
+        ImagePicker.UIImagePickerPreferredAssetRepresentationMode.Current
     });
     if (res.canceled || !res.assets?.length) return;
     for (const asset of res.assets) {
