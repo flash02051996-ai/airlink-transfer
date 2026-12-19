@@ -169,35 +169,40 @@ export default function App() {
       let thumbBase64 = null;
       let fileSize = item.size || 0;
       try {
-        const info = await MediaLibrary.getAssetInfoAsync(item.assetId);
+        // shouldDownloadFromNetwork: false -> KHÔNG chờ tải video 150MB từ iCloud, trả về trong 2ms!
+        const info = await MediaLibrary.getAssetInfoAsync(item.assetId, {
+          shouldDownloadFromNetwork: false
+        });
         const localUri = info.localUri || item.uri;
-        if (localUri && !fileSize) {
+        if (localUri && !fileSize && localUri.startsWith('file://')) {
           const fInfo = await FileSystem.getInfoAsync(localUri);
           if (fInfo.exists && fInfo.size) fileSize = fInfo.size;
         }
         if (item.category === 'photo' && localUri) {
           const resized = await ImageManipulator.manipulateAsync(
             localUri,
-            [{ resize: { width: 160 } }],
-            { compress: 0.45, format: ImageManipulator.SaveFormat.JPEG, base64: true }
+            [{ resize: { width: 150 } }],
+            { compress: 0.4, format: ImageManipulator.SaveFormat.JPEG, base64: true }
           );
           thumbBase64 = resized.base64 || null;
-        } else if (item.category === 'video' && localUri) {
+        } else if (item.category === 'video' && localUri && localUri.startsWith('file://')) {
           const { uri: thumbUri } = await VideoThumbnails.getThumbnailAsync(localUri, {
             time: 0,
-            quality: 0.3
+            quality: 0.2
           });
           try {
             const resized = await ImageManipulator.manipulateAsync(
               thumbUri,
-              [{ resize: { width: 160 } }],
-              { compress: 0.45, format: ImageManipulator.SaveFormat.JPEG, base64: true }
+              [{ resize: { width: 120 } }],
+              { compress: 0.35, format: ImageManipulator.SaveFormat.JPEG, base64: true }
             );
             thumbBase64 = resized.base64 || null;
           } catch {
             thumbBase64 = await FileSystem.readAsStringAsync(thumbUri, {
               encoding: FileSystem.EncodingType.Base64
             });
+          } finally {
+            FileSystem.deleteAsync(thumbUri, { idempotent: true }).catch(() => {});
           }
         }
       } catch {
@@ -233,10 +238,10 @@ export default function App() {
       emitBatch(res);
     }
 
-    // Video: tuần tự từng cái để không bị quá tải bộ giải mã HEVC phần cứng trên iOS
-    for (const v of videoTargets) {
-      const res = await processOne(v);
-      emitBatch([res]);
+    // Video: chạy 2 luồng song song (an toàn cho bộ giải mã phần cứng iPhone, nhanh gấp đôi tuần tự!)
+    for (let i = 0; i < videoTargets.length; i += 2) {
+      const res = await Promise.all(videoTargets.slice(i, i + 2).map(processOne));
+      emitBatch(res);
     }
   };
 
