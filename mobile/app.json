@@ -1,0 +1,34 @@
+{
+  "expo": {
+    "name": "AirLink",
+    "slug": "airlink-mobile",
+    "version": "1.0.0",
+    "orientation": "portrait",
+    "userInterfaceStyle": "dark",
+    "ios": {
+      "supportsTablet": true,
+      "bundleIdentifier": "com.airlink.transfer",
+      "infoPlist": {
+        "NSCameraUsageDescription": "AirLink cần quyền Camera để quét mã QR ghép nối với máy tính.",
+        "NSPhotoLibraryUsageDescription": "AirLink cần quyền truy cập Thư viện ảnh để gửi ảnh và video sang máy tính.",
+        "NSLocalNetworkUsageDescription": "AirLink cần truy cập mạng Wi-Fi nội bộ để truyền file tốc độ cao sang máy tính."
+      }
+    },
+    "android": {
+      "package": "com.airlink.transfer",
+      "permissions": [
+        "CAMERA",
+        "READ_EXTERNAL_STORAGE",
+        "WRITE_EXTERNAL_STORAGE"
+      ]
+    },
+    "plugins": [
+      [
+        "expo-camera",
+        {
+          "cameraPermission": "Cho phép AirLink sử dụng camera để quét mã QR ghép nối."
+        }
+      ]
+    ]
+  }
+}
