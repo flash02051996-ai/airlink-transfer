@@ -187,15 +187,21 @@ export default function App() {
               thumbBase64 = resized.base64 || null;
             } else if (item.category === 'video' && localUri) {
               const { uri: thumbUri } = await VideoThumbnails.getThumbnailAsync(localUri, {
-                time: 500,
-                quality: 0.4
+                time: 0,
+                quality: 0.3
               });
-              const resized = await ImageManipulator.manipulateAsync(
-                thumbUri,
-                [{ resize: { width: 160 } }],
-                { compress: 0.45, format: ImageManipulator.SaveFormat.JPEG, base64: true }
-              );
-              thumbBase64 = resized.base64 || null;
+              try {
+                const resized = await ImageManipulator.manipulateAsync(
+                  thumbUri,
+                  [{ resize: { width: 160 } }],
+                  { compress: 0.45, format: ImageManipulator.SaveFormat.JPEG, base64: true }
+                );
+                thumbBase64 = resized.base64 || null;
+              } catch {
+                thumbBase64 = await FileSystem.readAsStringAsync(thumbUri, {
+                  encoding: FileSystem.EncodingType.Base64
+                });
+              }
             }
           } catch {
             // ignore iCloud-only assets
