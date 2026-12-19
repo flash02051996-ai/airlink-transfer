@@ -36,17 +36,20 @@ jobs:
         working-directory: mobile
         run: npx expo prebuild --platform android --clean
 
-      - name: Fix Kotlin version 1.9.25 for Compose Compiler 1.5.15
+      - name: Force Kotlin 1.9.25 on Gradle classpath for Compose Compiler 1.5.15
         working-directory: mobile/android
         run: |
           echo "android.kotlinVersion=1.9.25" >> gradle.properties
-          sed -i 's/1\.9\.24/1.9.25/g' build.gradle || true
+          echo "kotlinVersion=1.9.25" >> gradle.properties
+          sed -i "s/classpath('org.jetbrains.kotlin:kotlin-gradle-plugin')/classpath('org.jetbrains.kotlin:kotlin-gradle-plugin:1.9.25')/g" build.gradle
+          sed -i 's/classpath("org.jetbrains.kotlin:kotlin-gradle-plugin")/classpath("org.jetbrains.kotlin:kotlin-gradle-plugin:1.9.25")/g' build.gradle
+          grep -n "kotlin" build.gradle || true
 
       - name: Build Android Release APK
         working-directory: mobile/android
         run: |
           chmod +x gradlew
-          ./gradlew assembleRelease
+          ./gradlew assembleRelease -PkotlinVersion=1.9.25 -Pandroid.kotlinVersion=1.9.25
 
       - name: Copy APK to AirLink-Android.apk
         working-directory: mobile/android
