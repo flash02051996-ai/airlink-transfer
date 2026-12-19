@@ -76,6 +76,7 @@ export default function App() {
   const [keepAliveBg, setKeepAliveBg] = useState(true);
   const [mobileTab, setMobileTab] = useState('library'); // 'library' | 'fromPc'
   const [mobileFilter, setMobileFilter] = useState('recent'); // 'recent' | 'date' | 'photo' | 'video'
+  const [expandedMobileDates, setExpandedMobileDates] = useState({}); // Mặc định thu gọn tất cả các ngày
   const [selectedLocalIds, setSelectedLocalIds] = useState([]);
 
   const bgSoundRef = useRef(null);
@@ -1025,11 +1026,21 @@ export default function App() {
                       const allDayChecked =
                         group.items.length > 0 &&
                         group.items.every((x) => selectedLocalIds.includes(x.id));
+                      const isExpanded = Boolean(expandedMobileDates[group.label]);
+                      const toggleExpandDay = () =>
+                        setExpandedMobileDates((prev) => ({
+                          ...prev,
+                          [group.label]: !prev[group.label]
+                        }));
                       return (
-                        <View style={{ marginBottom: 12 }}>
-                          <View style={styles.dateGroupHeader}>
+                        <View style={{ marginBottom: 10 }}>
+                          <TouchableOpacity
+                            style={styles.dateGroupHeader}
+                            activeOpacity={0.75}
+                            onPress={toggleExpandDay}
+                          >
                             <Text style={styles.dateGroupTitle}>
-                              {group.label} ({group.items.length})
+                              {isExpanded ? '▼' : '▶'} {group.label} ({group.items.length})
                             </Text>
                             <TouchableOpacity
                               style={[
@@ -1044,45 +1055,47 @@ export default function App() {
                                   allDayChecked && { color: '#ffffff' }
                                 ]}
                               >
-                                {allDayChecked ? '✓ Đã chọn ngày' : '☐ Chọn cả ngày'}
+                                {allDayChecked ? '✓ Đã chọn' : '☐ Chọn ngày'}
                               </Text>
                             </TouchableOpacity>
-                          </View>
-                          <View style={{ flexDirection: 'row', flexWrap: 'wrap' }}>
-                            {group.items.map((item) => {
-                              const selected = selectedLocalIds.includes(item.id);
-                              const imgSource = item.thumbBase64
-                                ? { uri: `data:image/jpeg;base64,${item.thumbBase64}` }
-                                : item.uri
-                                ? { uri: item.uri }
-                                : null;
-                              return (
-                                <TouchableOpacity
-                                  key={item.id}
-                                  style={[styles.gridCell, selected && styles.gridCellSelected]}
-                                  onPress={() => toggleSelectLocalItem(item.id)}
-                                >
-                                  {imgSource ? (
-                                    <Image source={imgSource} style={styles.gridImg} />
-                                  ) : (
-                                    <View style={styles.gridPlaceholder}>
-                                      <Text style={{ fontSize: 22 }}>{item.category === 'video' ? '🎬' : '🖼️'}</Text>
-                                    </View>
-                                  )}
-                                  {item.category === 'video' && (
-                                    <View style={styles.gridVideoTag}>
-                                      <Text style={styles.gridVideoText}>🎬</Text>
-                                    </View>
-                                  )}
-                                  {selected && (
-                                    <View style={styles.gridCheck}>
-                                      <Text style={{ color: '#fff', fontWeight: '800', fontSize: 12 }}>✓</Text>
-                                    </View>
-                                  )}
-                                </TouchableOpacity>
-                              );
-                            })}
-                          </View>
+                          </TouchableOpacity>
+                          {isExpanded && (
+                            <View style={{ flexDirection: 'row', flexWrap: 'wrap' }}>
+                              {group.items.map((item) => {
+                                const selected = selectedLocalIds.includes(item.id);
+                                const imgSource = item.thumbBase64
+                                  ? { uri: `data:image/jpeg;base64,${item.thumbBase64}` }
+                                  : item.uri
+                                  ? { uri: item.uri }
+                                  : null;
+                                return (
+                                  <TouchableOpacity
+                                    key={item.id}
+                                    style={[styles.gridCell, selected && styles.gridCellSelected]}
+                                    onPress={() => toggleSelectLocalItem(item.id)}
+                                  >
+                                    {imgSource ? (
+                                      <Image source={imgSource} style={styles.gridImg} />
+                                    ) : (
+                                      <View style={styles.gridPlaceholder}>
+                                        <Text style={{ fontSize: 22 }}>{item.category === 'video' ? '🎬' : '🖼️'}</Text>
+                                      </View>
+                                    )}
+                                    {item.category === 'video' && (
+                                      <View style={styles.gridVideoTag}>
+                                        <Text style={styles.gridVideoText}>🎬</Text>
+                                      </View>
+                                    )}
+                                    {selected && (
+                                      <View style={styles.gridCheck}>
+                                        <Text style={{ color: '#fff', fontWeight: '800', fontSize: 12 }}>✓</Text>
+                                      </View>
+                                    )}
+                                  </TouchableOpacity>
+                                );
+                              })}
+                            </View>
+                          )}
                         </View>
                       );
                     }}
