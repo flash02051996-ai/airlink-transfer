@@ -3,16 +3,17 @@
     "name": "AirLink",
     "slug": "airlink-mobile",
     "version": "1.0.0",
+    "icon": "./assets/icon.png",
     "orientation": "portrait",
     "userInterfaceStyle": "dark",
     "ios": {
       "supportsTablet": true,
-      "bundleIdentifier": "com.airlink.transfer",
+      "bundleIdentifier": "com.vtnk.airlink2026",
       "infoPlist": {
         "NSCameraUsageDescription": "AirLink cần quyền Camera để quét mã QR ghép nối với máy tính.",
         "NSPhotoLibraryUsageDescription": "AirLink cần quyền truy cập Thư viện ảnh để gửi ảnh và video sang máy tính.",
         "NSLocalNetworkUsageDescription": "AirLink cần truy cập mạng Wi-Fi nội bộ để truyền file tốc độ cao sang máy tính.",
-        "UIBackgroundModes": ["fetch", "processing"]
+        "UIBackgroundModes": ["audio", "fetch", "processing"]
       }
     },
     "android": {

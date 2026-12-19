@@ -1,7 +1,9 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
   Alert,
+  AppState,
   FlatList,
+  Image,
   Platform,
   SafeAreaView,
   StyleSheet,
@@ -16,6 +18,8 @@ import * as DocumentPicker from 'expo-document-picker';
 import * as ImagePicker from 'expo-image-picker';
 import * as MediaLibrary from 'expo-media-library';
 import * as ImageManipulator from 'expo-image-manipulator';
+import * as VideoThumbnails from 'expo-video-thumbnails';
+import { Audio, InterruptionModeIOS } from 'expo-av';
 import * as FileSystem from 'expo-file-system';
 import * as Sharing from 'expo-sharing';
 import * as Device from 'expo-device';
@@ -27,11 +31,29 @@ import {
   uploadFileOverLan
 } from './src/transferEngine';
 
+const SAVED_PCS_FILE = `${FileSystem.documentDirectory}airlink_saved_pcs.json`;
+
 function formatBytes(bytes) {
   if (!bytes) return '0 B';
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1048576) return `${(bytes / 1024).toFixed(1)} KB`;
   return `${(bytes / 1048576).toFixed(1)} MB`;
+}
+
+function formatMobileDateLabel(ts) {
+  if (!ts) return 'Khác';
+  const d = new Date(ts);
+  const today = new Date();
+  const yesterday = new Date();
+  yesterday.setDate(today.getDate() - 1);
+  const sameDay = (a, b) =>
+    a.getFullYear() === b.getFullYear() &&
+    a.getMonth() === b.getMonth() &&
+    a.getDate() === b.getDate();
+  const label = `${String(d.getDate()).padStart(2, '0')}/${String(d.getMonth() + 1).padStart(2, '0')}/${d.getFullYear()}`;
+  if (sameDay(d, today)) return `Hôm nay — ${label}`;
+  if (sameDay(d, yesterday)) return `Hôm qua — ${label}`;
+  return `Ngày ${label}`;
 }
 
 export default function App() {
@@ -50,9 +72,17 @@ export default function App() {
   const [receivedRemoteFiles, setReceivedRemoteFiles] = useState([]);
   const [syncedCatalog, setSyncedCatalog] = useState([]);
   const [libraryTotal, setLibraryTotal] = useState(0);
+  const [savedPcs, setSavedPcs] = useState([]);
+  const [keepAliveBg, setKeepAliveBg] = useState(true);
+  const [mobileTab, setMobileTab] = useState('library'); // 'library' | 'fromPc'
+  const [mobileFilter, setMobileFilter] = useState('recent'); // 'recent' | 'date' | 'photo' | 'video'
+  const [selectedLocalIds, setSelectedLocalIds] = useState([]);
+
+  const bgSoundRef = useRef(null);
 
   const lanWsRef = useRef(null);
   const netWsRef = useRef(null);
+  const lastTargetRef = useRef(null); // Lưu PC gần nhất để tự kết nối lại khi mở sáng màn hình!
   const syncedCatalogRef = useRef([]);
   const activeLanUrlRef = useRef('');
   const libraryCursorRef = useRef(null);
@@ -72,7 +102,31 @@ export default function App() {
   }, [activeLanUrl]);
 
   useEffect(() => {
+    // Tải danh sách máy tính đã từng kết nối (lưu lâu dài trên iPhone)
+    (async () => {
+      try {
+        const info = await FileSystem.getInfoAsync(SAVED_PCS_FILE);
+        if (info.exists) {
+          const raw = await FileSystem.readAsStringAsync(SAVED_PCS_FILE);
+          const list = JSON.parse(raw);
+          if (Array.isArray(list)) setSavedPcs(list);
+        }
+      } catch {
+        // ignore
+      }
+    })();
+
+    const sub = AppState.addEventListener('change', (nextState) => {
+      if (nextState === 'active' && lastTargetRef.current) {
+        const ws = lanWsRef.current;
+        if (!ws || ws.readyState === 2 || ws.readyState === 3) {
+          const { url, name, isTunnel } = lastTargetRef.current;
+          connectLan(url, name, isTunnel);
+        }
+      }
+    });
     return () => {
+      sub.remove();
       lanWsRef.current?.close();
       netWsRef.current?.close();
     };
@@ -152,6 +206,17 @@ export default function App() {
               { compress: 0.55, format: ImageManipulator.SaveFormat.JPEG, base64: true }
             );
             thumbBase64 = resized.base64 || null;
+          } else if (asset.mediaType === 'video' && localUri) {
+            const { uri: thumbUri } = await VideoThumbnails.getThumbnailAsync(localUri, {
+              time: 500,
+              quality: 0.5
+            });
+            const resized = await ImageManipulator.manipulateAsync(
+              thumbUri,
+              [{ resize: { width: 220 } }],
+              { compress: 0.55, format: ImageManipulator.SaveFormat.JPEG, base64: true }
+            );
+            thumbBase64 = resized.base64 || null;
           }
         } catch {
           // Bỏ qua thumbnail nếu ảnh HEIC/iCloud chưa tải cục bộ
@@ -164,6 +229,8 @@ export default function App() {
           name: asset.filename || `IMG_${asset.id}.${asset.mediaType === 'video' ? 'mp4' : 'jpg'}`,
           category: asset.mediaType === 'video' ? 'video' : 'photo',
           size: fileSize,
+          createdAt: asset.creationTime || 0,
+          duration: asset.duration || 0,
           mimeType: asset.mediaType === 'video' ? 'video/mp4' : 'image/jpeg',
           thumbBase64
         });
@@ -179,11 +246,13 @@ export default function App() {
             append: !reset,
             hasNextPage: page.hasNextPage,
             totalCount: page.totalCount || nextList.length,
-            items: batchItems.map(({ id, name, category, size, thumbBase64 }) => ({
+            items: batchItems.map(({ id, name, category, size, createdAt, duration, thumbBase64 }) => ({
               id,
               name,
               category,
               size,
+              createdAt,
+              duration,
               thumbBase64
             }))
           })
@@ -200,7 +269,55 @@ export default function App() {
     }
   };
 
+  const startBackgroundKeepAlive = async () => {
+    try {
+      if (bgSoundRef.current) return;
+      await Audio.setAudioModeAsync({
+        allowsRecordingIOS: false,
+        staysActiveInBackground: true,
+        playsInSilentModeIOS: true,
+        interruptionModeIOS: InterruptionModeIOS.MixWithOthers,
+        shouldDuckAndroid: false
+      });
+      const { sound } = await Audio.Sound.createAsync(
+        require('./assets/silence.wav'),
+        { isLooping: true, volume: 0.0, shouldPlay: true }
+      );
+      bgSoundRef.current = sound;
+    } catch {
+      // ignore if audio session unavailable
+    }
+  };
+
+  const stopBackgroundKeepAlive = async () => {
+    try {
+      if (bgSoundRef.current) {
+        await bgSoundRef.current.stopAsync();
+        await bgSoundRef.current.unloadAsync();
+        bgSoundRef.current = null;
+      }
+    } catch {
+      bgSoundRef.current = null;
+    }
+  };
+
+  useEffect(() => {
+    if (connectionMode && keepAliveBg) {
+      startBackgroundKeepAlive();
+    } else {
+      stopBackgroundKeepAlive();
+    }
+  }, [connectionMode, keepAliveBg]);
+
+  useEffect(() => {
+    return () => {
+      stopBackgroundKeepAlive();
+    };
+  }, []);
+
   const disconnectAll = () => {
+    lastTargetRef.current = null;
+    stopBackgroundKeepAlive();
     lanWsRef.current?.close();
     netWsRef.current?.close();
     lanWsRef.current = null;
@@ -213,7 +330,52 @@ export default function App() {
     setStatusMsg('Đã ngắt kết nối khỏi PC.');
   };
 
+  const savePcRecord = async (record) => {
+    if (!record || (!record.lanUrls?.length && !record.publicUrl)) return;
+    setSavedPcs((prev) => {
+      const key = record.name || record.lanUrls?.[0] || record.publicUrl;
+      const next = [
+        { ...record, id: key, lastUsed: Date.now() },
+        ...prev.filter((p) => p.id !== key)
+      ].slice(0, 6);
+      FileSystem.writeAsStringAsync(SAVED_PCS_FILE, JSON.stringify(next)).catch(() => {});
+      return next;
+    });
+  };
+
+  const removeSavedPc = async (id) => {
+    setSavedPcs((prev) => {
+      const next = prev.filter((p) => p.id !== id);
+      FileSystem.writeAsStringAsync(SAVED_PCS_FILE, JSON.stringify(next)).catch(() => {});
+      return next;
+    });
+  };
+
+  const reconnectSavedPc = async (pc) => {
+    setStatusMsg(`Đang kết nối lại với ${pc.name || 'PC'}...`);
+    if (pc.lanUrls?.length) {
+      const lanMatch = await probeLanUrls(pc.lanUrls);
+      if (lanMatch) {
+        await connectLan(lanMatch.lanUrl, lanMatch.deviceName, false);
+        return;
+      }
+    }
+    if (pc.publicUrl) {
+      const pubMatch = await probeLanUrls([pc.publicUrl]);
+      if (pubMatch) {
+        await connectLan(pubMatch.lanUrl, pubMatch.deviceName, true);
+        return;
+      }
+    }
+    Alert.alert(
+      'Không tìm thấy máy tính',
+      'Hãy chắc chắn App AirLink trên PC đang mở (nếu đổi mạng Wi-Fi hoặc link 3G/4G mới, hãy quét lại mã QR 1 lần).'
+    );
+    setStatusMsg('Không kết nối được tới PC đã lưu.');
+  };
+
   const connectLan = async (lanUrl, hostName, isInternetTunnel = false) => {
+    lastTargetRef.current = { url: lanUrl, name: hostName, isTunnel: isInternetTunnel };
     lanWsRef.current?.close();
     const modeLabel = isInternetTunnel ? '3G/4G/5G (Internet)' : 'LAN (Wi-Fi)';
     setConnectionMode(isInternetTunnel ? 'INTERNET_DIRECT' : 'LAN');
@@ -393,6 +555,14 @@ export default function App() {
         if (parsed.code) setPairingCode(parsed.code);
         if (parsed.signalingUrl) setSignalingUrl(parsed.signalingUrl);
 
+        await savePcRecord({
+          name: parsed.deviceName || 'AirLink PC',
+          lanUrls: parsed.lanUrls || [],
+          publicUrl: parsed.publicUrl || '',
+          signalingUrl: parsed.signalingUrl || '',
+          code: parsed.code || ''
+        });
+
         setStatusMsg('Đang kiểm tra kết nối Wi-Fi nội bộ (LAN)...');
         const lanMatch = await probeLanUrls(parsed.lanUrls || []);
         if (lanMatch) {
@@ -414,11 +584,46 @@ export default function App() {
       }
     } catch {
       if (data.startsWith('http://') || data.startsWith('https://')) {
-        const isTunnel = data.startsWith('https://') || data.includes('trycloudflare.com');
-        const match = await probeLanUrls([data]);
-        if (match) {
-          await connectLan(match.lanUrl, match.deviceName, isTunnel);
-          return;
+        // Hỗ trợ 1 mã QR thông minh duy nhất: https://xxx.trycloudflare.com/?lan=http://192.168.x.x:4545&code=...&name=...
+        const [rawBase, rawQuery = ''] = data.split('?');
+        const baseClean = rawBase.replace(/\/$/, '');
+        const getParam = (key) => {
+          const m = rawQuery.match(new RegExp(`(?:^|&)${key}=([^&]*)`));
+          return m ? decodeURIComponent(m[1].replace(/\+/g, ' ')) : '';
+        };
+        const lanParam = getParam('lan').replace(/\/$/, '');
+        const nameParam = getParam('name') || 'AirLink PC';
+        const codeParam = getParam('code');
+        const isBaseTunnel = baseClean.startsWith('https://') || baseClean.includes('trycloudflare.com');
+
+        if (codeParam) setPairingCode(codeParam);
+
+        const lanUrlsToTry = lanParam ? [lanParam] : (!isBaseTunnel ? [baseClean] : []);
+        const publicUrlToTry = isBaseTunnel ? baseClean : '';
+
+        await savePcRecord({
+          name: nameParam,
+          lanUrls: lanUrlsToTry,
+          publicUrl: publicUrlToTry,
+          code: codeParam
+        });
+
+        // Ưu tiên thử Wi-Fi LAN trước cho tốc độ tối đa, nếu đang bật 3G/4G/5G tự chuyển sang Public URL!
+        if (lanUrlsToTry.length) {
+          setStatusMsg('Đang kiểm tra kết nối Wi-Fi nội bộ (LAN)...');
+          const lanMatch = await probeLanUrls(lanUrlsToTry);
+          if (lanMatch) {
+            await connectLan(lanMatch.lanUrl, lanMatch.deviceName || nameParam, false);
+            return;
+          }
+        }
+        if (publicUrlToTry) {
+          setStatusMsg('Đang kết nối qua 3G/4G/5G (Internet Tunnel)...');
+          const pubMatch = await probeLanUrls([publicUrlToTry]);
+          if (pubMatch) {
+            await connectLan(pubMatch.lanUrl, pubMatch.deviceName || nameParam, true);
+            return;
+          }
         }
       }
     }
@@ -486,6 +691,30 @@ export default function App() {
     }
   };
 
+  const toggleSelectLocalItem = (id) => {
+    setSelectedLocalIds((prev) =>
+      prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]
+    );
+  };
+
+  const sendSelectedLibraryItems = async () => {
+    if (!selectedLocalIds.length) return;
+    const targets = syncedCatalog.filter((item) => selectedLocalIds.includes(item.id));
+    setSelectedLocalIds([]);
+    for (const item of targets) {
+      let uploadUri = item.uri;
+      if (item.assetId) {
+        try {
+          const info = await MediaLibrary.getAssetInfoAsync(item.assetId);
+          if (info.localUri) uploadUri = info.localUri;
+        } catch {
+          // fallback item.uri
+        }
+      }
+      await sendSingleFile({ uri: uploadUri, name: item.name, mimeType: item.mimeType });
+    }
+  };
+
   const pickMediaAndSend = async () => {
     const res = await ImagePicker.launchImageLibraryAsync({
       mediaTypes: ['images', 'videos'],
@@ -542,6 +771,31 @@ export default function App() {
     }
   };
 
+  const filteredMobileCatalog = syncedCatalog.filter((item) => {
+    if (mobileFilter === 'photo') return item.category === 'photo';
+    if (mobileFilter === 'video') return item.category === 'video';
+    return true;
+  });
+
+  const mobileDateGroups = (() => {
+    const map = new Map();
+    for (const item of filteredMobileCatalog) {
+      const key = formatMobileDateLabel(item.createdAt);
+      if (!map.has(key)) map.set(key, []);
+      map.get(key).push(item);
+    }
+    return Array.from(map.entries()).map(([label, items]) => ({ label, items }));
+  })();
+
+  const toggleSelectWholeDay = (items) => {
+    const ids = items.map((i) => i.id);
+    setSelectedLocalIds((prev) => {
+      const allSelected = ids.every((id) => prev.includes(id));
+      if (allSelected) return prev.filter((id) => !ids.includes(id));
+      return Array.from(new Set([...prev, ...ids]));
+    });
+  };
+
   if (scanning) {
     return (
       <View style={styles.scannerContainer}>
@@ -580,36 +834,63 @@ export default function App() {
         <Text style={styles.status}>{statusMsg}</Text>
 
         {!connectionMode ? (
-          <View style={styles.card}>
-            <TouchableOpacity style={styles.primaryBtn} onPress={openScanner}>
-              <Text style={styles.btnText}>Quét mã QR trên App PC</Text>
-            </TouchableOpacity>
+          <View style={{ flex: 1 }}>
+            {savedPcs.length > 0 && (
+              <View style={styles.card}>
+                <Text style={styles.cardTitle}>Máy tính đã từng kết nối (1 chạm)</Text>
+                {savedPcs.map((pc) => (
+                  <View key={pc.id} style={styles.fileItem}>
+                    <View style={{ flex: 1 }}>
+                      <Text style={styles.fileName} numberOfLines={1}>{pc.name}</Text>
+                      <Text style={styles.muted} numberOfLines={1}>
+                        {pc.lanUrls?.[0] || pc.publicUrl}
+                      </Text>
+                    </View>
+                    <TouchableOpacity
+                      style={[styles.downloadBtn, { backgroundColor: '#16a34a' }]}
+                      onPress={() => reconnectSavedPc(pc)}
+                    >
+                      <Text style={styles.downloadBtnText}>Kết nối</Text>
+                    </TouchableOpacity>
+                    <TouchableOpacity onPress={() => removeSavedPc(pc.id)} style={{ paddingHorizontal: 4 }}>
+                      <Text style={{ color: '#dc2626', fontWeight: '700', fontSize: 12 }}>Xóa</Text>
+                    </TouchableOpacity>
+                  </View>
+                ))}
+              </View>
+            )}
 
-            <Text style={styles.divider}>— Hoặc nhập mã ghép nối 6 số —</Text>
+            <View style={styles.card}>
+              <TouchableOpacity style={styles.primaryBtn} onPress={openScanner}>
+                <Text style={styles.btnText}>Quét mã QR trên App PC</Text>
+              </TouchableOpacity>
 
-            <TextInput
-              style={styles.input}
-              placeholder="Mã 6 chữ số (vd: 482910)"
-              placeholderTextColor="#94a3b8"
-              keyboardType="number-pad"
-              maxLength={6}
-              value={pairingCode}
-              onChangeText={setPairingCode}
-            />
-            <TextInput
-              style={styles.input}
-              placeholder="Signaling URL (vd: ws://192.168.1.5:4000)"
-              placeholderTextColor="#94a3b8"
-              autoCapitalize="none"
-              value={signalingUrl}
-              onChangeText={setSignalingUrl}
-            />
-            <TouchableOpacity
-              style={styles.secondaryBtn}
-              onPress={() => connectInternetSignaling(signalingUrl, pairingCode)}
-            >
-              <Text style={styles.secondaryBtnText}>Liên kết với PC</Text>
-            </TouchableOpacity>
+              <Text style={styles.divider}>— Hoặc nhập mã ghép nối 6 số —</Text>
+
+              <TextInput
+                style={styles.input}
+                placeholder="Mã 6 chữ số (vd: 482910)"
+                placeholderTextColor="#94a3b8"
+                keyboardType="number-pad"
+                maxLength={6}
+                value={pairingCode}
+                onChangeText={setPairingCode}
+              />
+              <TextInput
+                style={styles.input}
+                placeholder="Signaling URL (vd: ws://192.168.1.5:4000)"
+                placeholderTextColor="#94a3b8"
+                autoCapitalize="none"
+                value={signalingUrl}
+                onChangeText={setSignalingUrl}
+              />
+              <TouchableOpacity
+                style={styles.secondaryBtn}
+                onPress={() => connectInternetSignaling(signalingUrl, pairingCode)}
+              >
+                <Text style={styles.secondaryBtnText}>Liên kết với PC</Text>
+              </TouchableOpacity>
+            </View>
           </View>
         ) : (
           <View style={{ flex: 1 }}>
@@ -621,36 +902,56 @@ export default function App() {
                 </TouchableOpacity>
               </View>
 
-              {(connectionMode === 'LAN' || connectionMode === 'INTERNET_DIRECT') && (
-                <View style={[styles.actionRow, { marginBottom: 10 }]}>
-                  <TouchableOpacity
-                    style={[styles.syncBtn, { flex: 1 }]}
-                    onPress={() => syncPhoneMediaLibrary({ reset: true })}
-                  >
-                    <Text style={styles.btnText}>
-                      Thư viện Ảnh ({syncedCatalog.length}/{libraryTotal || syncedCatalog.length})
-                    </Text>
-                  </TouchableOpacity>
-                  <TouchableOpacity
-                    style={[styles.syncBtn, { flex: 1, backgroundColor: '#0284c7' }]}
-                    onPress={syncDocumentsToPcBrowser}
-                  >
-                    <Text style={styles.btnText}>+ Thêm Tệp cho PC</Text>
-                  </TouchableOpacity>
-                </View>
-              )}
+              <TouchableOpacity
+                style={[
+                  styles.secondaryBtn,
+                  {
+                    marginBottom: 10,
+                    paddingVertical: 9,
+                    backgroundColor: keepAliveBg ? '#ecfdf5' : '#f8fafc',
+                    borderColor: keepAliveBg ? '#16a34a' : '#cbd5e1'
+                  }
+                ]}
+                onPress={() => setKeepAliveBg((v) => !v)}
+              >
+                <Text style={{ color: keepAliveBg ? '#15803d' : '#475569', fontWeight: '700', fontSize: 12.5 }}>
+                  Chạy nền khi tắt màn hình: {keepAliveBg ? 'ĐANG BẬT (Giữ kết nối)' : 'ĐANG TẮT'}
+                </Text>
+              </TouchableOpacity>
 
               <View style={styles.actionRow}>
-                <TouchableOpacity style={[styles.primaryBtn, { flex: 1 }]} onPress={pickMediaAndSend}>
-                  <Text style={styles.btnText}>Gửi Ảnh / Video</Text>
+                <TouchableOpacity
+                  style={[
+                    mobileTab === 'library' ? styles.primaryBtn : styles.secondaryBtn,
+                    { flex: 1, paddingVertical: 10 }
+                  ]}
+                  onPress={() => setMobileTab('library')}
+                >
+                  <Text style={mobileTab === 'library' ? styles.btnText : styles.secondaryBtnText}>
+                    Thư viện ({syncedCatalog.length}/{libraryTotal || syncedCatalog.length})
+                  </Text>
                 </TouchableOpacity>
-                <TouchableOpacity style={[styles.secondaryBtn, { flex: 1 }]} onPress={pickDocumentAndSend}>
-                  <Text style={styles.secondaryBtnText}>Gửi Tài liệu</Text>
+                <TouchableOpacity
+                  style={[
+                    mobileTab === 'fromPc' ? styles.primaryBtn : styles.secondaryBtn,
+                    { flex: 1, paddingVertical: 10 }
+                  ]}
+                  onPress={() => setMobileTab('fromPc')}
+                >
+                  <Text style={mobileTab === 'fromPc' ? styles.btnText : styles.secondaryBtnText}>
+                    Từ PC ({(connectionMode === 'INTERNET' ? receivedRemoteFiles : pcSharedFiles).length})
+                  </Text>
+                </TouchableOpacity>
+                <TouchableOpacity
+                  style={[styles.secondaryBtn, { paddingHorizontal: 12, paddingVertical: 10 }]}
+                  onPress={pickDocumentAndSend}
+                >
+                  <Text style={styles.secondaryBtnText}>+ Tệp</Text>
                 </TouchableOpacity>
               </View>
 
               {progress && (
-                <View style={{ marginTop: 12 }}>
+                <View style={{ marginTop: 10 }}>
                   <Text style={styles.muted}>
                     {progress.label} ({progress.percent}%)
                   </Text>
@@ -661,38 +962,213 @@ export default function App() {
               )}
             </View>
 
-            <View style={[styles.card, { flex: 1 }]}>
-              <Text style={styles.cardTitle}>
-                Tệp PC nhập vào ĐT (Import)
-              </Text>
-              <FlatList
-                data={connectionMode === 'INTERNET' ? receivedRemoteFiles : pcSharedFiles}
-                keyExtractor={(item) => item.id}
-                ListEmptyComponent={
-                  <Text style={styles.muted}>Chưa có tệp nào được PC gửi sang.</Text>
-                }
-                renderItem={({ item }) => (
-                  <View style={styles.fileItem}>
-                    <View style={{ flex: 1 }}>
-                      <Text style={styles.fileName} numberOfLines={1}>
-                        {item.name}
-                      </Text>
-                      <Text style={styles.muted}>{formatBytes(item.size)}</Text>
-                    </View>
+            {mobileTab === 'library' ? (
+              <View style={[styles.card, { flex: 1, padding: 10 }]}>
+                <View style={styles.rowBetween}>
+                  <Text style={[styles.cardTitle, { marginBottom: 0 }]}>
+                    Chạm ảnh/video để gửi nhanh
+                  </Text>
+                  {selectedLocalIds.length > 0 ? (
                     <TouchableOpacity
-                      style={styles.downloadBtn}
-                      onPress={() =>
-                        connectionMode === 'INTERNET'
-                          ? Sharing.shareAsync(item.uri)
-                          : handleDownloadFromPc(item)
-                      }
+                      style={[styles.downloadBtn, { backgroundColor: '#16a34a' }]}
+                      onPress={sendSelectedLibraryItems}
                     >
-                      <Text style={styles.downloadBtnText}>Tải & Lưu</Text>
+                      <Text style={styles.downloadBtnText}>
+                        Gửi ngay ({selectedLocalIds.length})
+                      </Text>
                     </TouchableOpacity>
-                  </View>
+                  ) : (
+                    <TouchableOpacity onPress={() => syncPhoneMediaLibrary({ reset: false })}>
+                      <Text style={{ color: '#0078d7', fontWeight: '700', fontSize: 12.5 }}>
+                        + Tải thêm
+                      </Text>
+                    </TouchableOpacity>
+                  )}
+                </View>
+
+                <View style={styles.filterRow}>
+                  {[
+                    { id: 'recent', label: 'Gần nhất' },
+                    { id: 'date', label: 'Theo ngày' },
+                    { id: 'photo', label: 'Ảnh' },
+                    { id: 'video', label: 'Video' }
+                  ].map((f) => (
+                    <TouchableOpacity
+                      key={f.id}
+                      style={[styles.filterPill, mobileFilter === f.id && styles.filterPillActive]}
+                      onPress={() => setMobileFilter(f.id)}
+                    >
+                      <Text
+                        style={[
+                          styles.filterPillText,
+                          mobileFilter === f.id && styles.filterPillTextActive
+                        ]}
+                      >
+                        {f.label}
+                      </Text>
+                    </TouchableOpacity>
+                  ))}
+                </View>
+
+                {mobileFilter === 'date' ? (
+                  <FlatList
+                    key="library-by-date"
+                    data={mobileDateGroups}
+                    keyExtractor={(g) => g.label}
+                    onEndReached={() => syncPhoneMediaLibrary({ reset: false })}
+                    onEndReachedThreshold={0.4}
+                    contentContainerStyle={{ paddingTop: 6 }}
+                    ListEmptyComponent={
+                      <Text style={styles.muted}>Đang nạp Thư viện Ảnh & Video của iPhone...</Text>
+                    }
+                    renderItem={({ item: group }) => {
+                      const allDayChecked =
+                        group.items.length > 0 &&
+                        group.items.every((x) => selectedLocalIds.includes(x.id));
+                      return (
+                        <View style={{ marginBottom: 12 }}>
+                          <View style={styles.dateGroupHeader}>
+                            <Text style={styles.dateGroupTitle}>
+                              {group.label} ({group.items.length})
+                            </Text>
+                            <TouchableOpacity
+                              style={[
+                                styles.dateCheckBtn,
+                                allDayChecked && { backgroundColor: '#16a34a', borderColor: '#16a34a' }
+                              ]}
+                              onPress={() => toggleSelectWholeDay(group.items)}
+                            >
+                              <Text
+                                style={[
+                                  styles.dateCheckText,
+                                  allDayChecked && { color: '#ffffff' }
+                                ]}
+                              >
+                                {allDayChecked ? '✓ Đã chọn ngày' : '☐ Chọn cả ngày'}
+                              </Text>
+                            </TouchableOpacity>
+                          </View>
+                          <View style={{ flexDirection: 'row', flexWrap: 'wrap' }}>
+                            {group.items.map((item) => {
+                              const selected = selectedLocalIds.includes(item.id);
+                              const imgSource = item.thumbBase64
+                                ? { uri: `data:image/jpeg;base64,${item.thumbBase64}` }
+                                : item.uri
+                                ? { uri: item.uri }
+                                : null;
+                              return (
+                                <TouchableOpacity
+                                  key={item.id}
+                                  style={[styles.gridCell, selected && styles.gridCellSelected]}
+                                  onPress={() => toggleSelectLocalItem(item.id)}
+                                >
+                                  {imgSource ? (
+                                    <Image source={imgSource} style={styles.gridImg} />
+                                  ) : (
+                                    <View style={styles.gridPlaceholder}>
+                                      <Text style={{ fontSize: 22 }}>{item.category === 'video' ? '🎬' : '🖼️'}</Text>
+                                    </View>
+                                  )}
+                                  {item.category === 'video' && (
+                                    <View style={styles.gridVideoTag}>
+                                      <Text style={styles.gridVideoText}>🎬</Text>
+                                    </View>
+                                  )}
+                                  {selected && (
+                                    <View style={styles.gridCheck}>
+                                      <Text style={{ color: '#fff', fontWeight: '800', fontSize: 12 }}>✓</Text>
+                                    </View>
+                                  )}
+                                </TouchableOpacity>
+                              );
+                            })}
+                          </View>
+                        </View>
+                      );
+                    }}
+                  />
+                ) : (
+                  <FlatList
+                    key="library-grid-3"
+                    data={filteredMobileCatalog}
+                    numColumns={3}
+                    keyExtractor={(item) => item.id}
+                    onEndReached={() => syncPhoneMediaLibrary({ reset: false })}
+                    onEndReachedThreshold={0.4}
+                    contentContainerStyle={{ paddingTop: 8 }}
+                    ListEmptyComponent={
+                      <Text style={styles.muted}>Đang nạp Thư viện Ảnh & Video của iPhone...</Text>
+                    }
+                    renderItem={({ item }) => {
+                      const selected = selectedLocalIds.includes(item.id);
+                      const imgSource = item.thumbBase64
+                        ? { uri: `data:image/jpeg;base64,${item.thumbBase64}` }
+                        : item.uri
+                        ? { uri: item.uri }
+                        : null;
+                      return (
+                        <TouchableOpacity
+                          style={[styles.gridCell, selected && styles.gridCellSelected]}
+                          onPress={() => toggleSelectLocalItem(item.id)}
+                        >
+                          {imgSource ? (
+                            <Image source={imgSource} style={styles.gridImg} />
+                          ) : (
+                            <View style={styles.gridPlaceholder}>
+                              <Text style={{ fontSize: 22 }}>{item.category === 'video' ? '🎬' : '🖼️'}</Text>
+                            </View>
+                          )}
+                          {item.category === 'video' && (
+                            <View style={styles.gridVideoTag}>
+                              <Text style={styles.gridVideoText}>🎬</Text>
+                            </View>
+                          )}
+                          {selected && (
+                            <View style={styles.gridCheck}>
+                              <Text style={{ color: '#fff', fontWeight: '800', fontSize: 12 }}>✓</Text>
+                            </View>
+                          )}
+                        </TouchableOpacity>
+                      );
+                    }}
+                  />
                 )}
-              />
-            </View>
+              </View>
+            ) : (
+              <View style={[styles.card, { flex: 1 }]}>
+                <Text style={styles.cardTitle}>
+                  Tệp PC nhập vào ĐT (Import)
+                </Text>
+                <FlatList
+                  key="from-pc-list"
+                  data={connectionMode === 'INTERNET' ? receivedRemoteFiles : pcSharedFiles}
+                  keyExtractor={(item) => item.id}
+                  ListEmptyComponent={
+                    <Text style={styles.muted}>Chưa có tệp nào được PC gửi sang.</Text>
+                  }
+                  renderItem={({ item }) => (
+                    <View style={styles.fileItem}>
+                      <View style={{ flex: 1 }}>
+                        <Text style={styles.fileName} numberOfLines={1}>
+                          {item.name}
+                        </Text>
+                        <Text style={styles.muted}>{formatBytes(item.size)}</Text>
+                      </View>
+                      <TouchableOpacity
+                        style={styles.downloadBtn}
+                        onPress={() =>
+                          connectionMode === 'INTERNET'
+                            ? Sharing.shareAsync(item.uri)
+                            : handleDownloadFromPc(item)
+                        }
+                      >
+                        <Text style={styles.downloadBtnText}>Tải & Lưu</Text>
+                      </TouchableOpacity>
+                    </View>
+                  )}
+                />
+              </View>
+            )}
           </View>
         )}
       </View>
@@ -778,5 +1254,75 @@ const styles = StyleSheet.create({
   downloadBtn: { backgroundColor: '#0078d7', paddingHorizontal: 12, paddingVertical: 8, borderRadius: 8 },
   downloadBtnText: { color: '#ffffff', fontWeight: '700', fontSize: 12.5 },
   scannerContainer: { flex: 1, backgroundColor: '#000', justifyContent: 'flex-end', padding: 24 },
-  cancelScanBtn: { backgroundColor: '#dc2626', padding: 14, borderRadius: 12, alignItems: 'center', marginBottom: 20 }
+  cancelScanBtn: { backgroundColor: '#dc2626', padding: 14, borderRadius: 12, alignItems: 'center', marginBottom: 20 },
+  gridCell: {
+    width: '31.5%',
+    aspectRatio: 1,
+    margin: '0.9%',
+    borderRadius: 8,
+    overflow: 'hidden',
+    backgroundColor: '#e2e8f0',
+    borderWidth: 2,
+    borderColor: 'transparent',
+    position: 'relative'
+  },
+  gridCellSelected: { borderColor: '#16a34a' },
+  gridImg: { width: '100%', height: '100%' },
+  gridPlaceholder: { flex: 1, alignItems: 'center', justifyContent: 'center' },
+  gridVideoTag: {
+    position: 'absolute',
+    bottom: 4,
+    right: 4,
+    backgroundColor: 'rgba(15,23,42,0.72)',
+    borderRadius: 4,
+    paddingHorizontal: 4,
+    paddingVertical: 1
+  },
+  gridVideoText: { color: '#fff', fontSize: 10 },
+  gridCheck: {
+    position: 'absolute',
+    top: 4,
+    left: 4,
+    width: 22,
+    height: 22,
+    borderRadius: 11,
+    backgroundColor: '#16a34a',
+    alignItems: 'center',
+    justifyContent: 'center'
+  },
+  filterRow: { flexDirection: 'row', gap: 6, marginTop: 8, marginBottom: 4 },
+  filterPill: {
+    flex: 1,
+    paddingVertical: 6,
+    borderRadius: 999,
+    backgroundColor: '#f1f5f9',
+    borderWidth: 1,
+    borderColor: '#cbd5e1',
+    alignItems: 'center'
+  },
+  filterPillActive: { backgroundColor: '#0078d7', borderColor: '#0078d7' },
+  filterPillText: { color: '#334155', fontSize: 12, fontWeight: '600' },
+  filterPillTextActive: { color: '#ffffff' },
+  dateGroupHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    backgroundColor: '#f1f5f9',
+    paddingHorizontal: 10,
+    paddingVertical: 7,
+    borderRadius: 8,
+    marginBottom: 6,
+    borderLeftWidth: 3,
+    borderLeftColor: '#0078d7'
+  },
+  dateGroupTitle: { color: '#0f172a', fontWeight: '700', fontSize: 12.5 },
+  dateCheckBtn: {
+    borderWidth: 1,
+    borderColor: '#0078d7',
+    backgroundColor: '#ffffff',
+    paddingHorizontal: 9,
+    paddingVertical: 4,
+    borderRadius: 6
+  },
+  dateCheckText: { color: '#0078d7', fontWeight: '700', fontSize: 11.5 }
 });
