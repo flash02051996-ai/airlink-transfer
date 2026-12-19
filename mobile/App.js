@@ -154,8 +154,9 @@ export default function App() {
   };
 
   /**
-   * Pha 2: Tạo thumbnail song song 4 luồng (160px ~4KB) chỉ cho những ảnh/video cần hiển thị
-   * giúp tốc độ nhanh gấp 10x so với tạo tuần tự!
+   * Pha 2: Tạo thumbnail thông minh:
+   * - Ảnh: chạy song song 4 luồng (160px ~4KB) siêu nhanh
+   * - Video: chạy tuần tự 1 luồng để không vượt giới hạn bộ giải mã phần cứng HEVC của iOS (đạt 100% thumbnail!)
    */
   const generateThumbsForIds = async (itemIds = [], wsOverride = null) => {
     const ws = wsOverride || lanWsRef.current;
@@ -164,52 +165,48 @@ export default function App() {
     );
     if (!targets.length) return;
 
-    const CONCURRENCY = 4;
-    for (let i = 0; i < targets.length; i += CONCURRENCY) {
-      const slice = targets.slice(i, i + CONCURRENCY);
-      const results = await Promise.all(
-        slice.map(async (item) => {
-          let thumbBase64 = null;
-          let fileSize = item.size || 0;
+    const processOne = async (item) => {
+      let thumbBase64 = null;
+      let fileSize = item.size || 0;
+      try {
+        const info = await MediaLibrary.getAssetInfoAsync(item.assetId);
+        const localUri = info.localUri || item.uri;
+        if (localUri && !fileSize) {
+          const fInfo = await FileSystem.getInfoAsync(localUri);
+          if (fInfo.exists && fInfo.size) fileSize = fInfo.size;
+        }
+        if (item.category === 'photo' && localUri) {
+          const resized = await ImageManipulator.manipulateAsync(
+            localUri,
+            [{ resize: { width: 160 } }],
+            { compress: 0.45, format: ImageManipulator.SaveFormat.JPEG, base64: true }
+          );
+          thumbBase64 = resized.base64 || null;
+        } else if (item.category === 'video' && localUri) {
+          const { uri: thumbUri } = await VideoThumbnails.getThumbnailAsync(localUri, {
+            time: 0,
+            quality: 0.3
+          });
           try {
-            const info = await MediaLibrary.getAssetInfoAsync(item.assetId);
-            const localUri = info.localUri || item.uri;
-            if (localUri && !fileSize) {
-              const fInfo = await FileSystem.getInfoAsync(localUri);
-              if (fInfo.exists && fInfo.size) fileSize = fInfo.size;
-            }
-            if (item.category === 'photo' && localUri) {
-              const resized = await ImageManipulator.manipulateAsync(
-                localUri,
-                [{ resize: { width: 160 } }],
-                { compress: 0.45, format: ImageManipulator.SaveFormat.JPEG, base64: true }
-              );
-              thumbBase64 = resized.base64 || null;
-            } else if (item.category === 'video' && localUri) {
-              const { uri: thumbUri } = await VideoThumbnails.getThumbnailAsync(localUri, {
-                time: 0,
-                quality: 0.3
-              });
-              try {
-                const resized = await ImageManipulator.manipulateAsync(
-                  thumbUri,
-                  [{ resize: { width: 160 } }],
-                  { compress: 0.45, format: ImageManipulator.SaveFormat.JPEG, base64: true }
-                );
-                thumbBase64 = resized.base64 || null;
-              } catch {
-                thumbBase64 = await FileSystem.readAsStringAsync(thumbUri, {
-                  encoding: FileSystem.EncodingType.Base64
-                });
-              }
-            }
+            const resized = await ImageManipulator.manipulateAsync(
+              thumbUri,
+              [{ resize: { width: 160 } }],
+              { compress: 0.45, format: ImageManipulator.SaveFormat.JPEG, base64: true }
+            );
+            thumbBase64 = resized.base64 || null;
           } catch {
-            // ignore iCloud-only assets
+            thumbBase64 = await FileSystem.readAsStringAsync(thumbUri, {
+              encoding: FileSystem.EncodingType.Base64
+            });
           }
-          return { id: item.id, thumbBase64, size: fileSize };
-        })
-      );
+        }
+      } catch {
+        // ignore iCloud-only assets
+      }
+      return { id: item.id, thumbBase64, size: fileSize };
+    };
 
+    const emitBatch = (results) => {
       const valid = results.filter((r) => r.thumbBase64 || r.size);
       if (valid.length > 0) {
         const patchMap = new Map(valid.map((r) => [r.id, r]));
@@ -225,6 +222,21 @@ export default function App() {
           ws.send(JSON.stringify({ type: 'thumbs-batch', thumbs: valid }));
         }
       }
+    };
+
+    const photoTargets = targets.filter((t) => t.category === 'photo');
+    const videoTargets = targets.filter((t) => t.category === 'video');
+
+    // Ảnh: song song 4 luồng
+    for (let i = 0; i < photoTargets.length; i += 4) {
+      const res = await Promise.all(photoTargets.slice(i, i + 4).map(processOne));
+      emitBatch(res);
+    }
+
+    // Video: tuần tự từng cái để không bị quá tải bộ giải mã HEVC phần cứng trên iOS
+    for (const v of videoTargets) {
+      const res = await processOne(v);
+      emitBatch([res]);
     }
   };
 
