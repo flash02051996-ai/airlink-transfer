@@ -17,11 +17,20 @@
       }
     },
     "android": {
-      "package": "com.airlink.transfer",
+      "package": "com.vtnk.airlink2026",
+      "adaptiveIcon": {
+        "foregroundImage": "./assets/icon.png",
+        "backgroundColor": "#0066CC"
+      },
       "permissions": [
         "CAMERA",
+        "READ_MEDIA_IMAGES",
+        "READ_MEDIA_VIDEO",
         "READ_EXTERNAL_STORAGE",
-        "WRITE_EXTERNAL_STORAGE"
+        "WRITE_EXTERNAL_STORAGE",
+        "ACCESS_NETWORK_STATE",
+        "ACCESS_WIFI_STATE",
+        "WAKE_LOCK"
       ]
     },
     "plugins": [
