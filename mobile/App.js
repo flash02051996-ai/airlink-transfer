@@ -6,6 +6,7 @@ import {
   Image,
   Platform,
   SafeAreaView,
+  StatusBar as RNStatusBar,
   StyleSheet,
   Text,
   TextInput,
@@ -267,67 +268,70 @@ export default function App() {
         return;
       }
 
-      setStatusMsg('Đang nạp siêu tốc toàn bộ Thư viện Ảnh & Video...');
+      setStatusMsg('Đang nạp siêu tốc Thư viện Ảnh & Video...');
       const allItems = [];
       let cursor = undefined;
       let hasMore = true;
       let totalCount = 0;
+      let batchIndex = 0;
 
       while (hasMore && allItems.length < 3000) {
         const page = await MediaLibrary.getAssetsAsync({
-          first: 500,
+          first: 200,
           after: cursor,
           mediaType: [MediaLibrary.MediaType.photo, MediaLibrary.MediaType.video],
           sortBy: [[MediaLibrary.SortBy.creationTime, false]]
         });
         totalCount = page.totalCount || totalCount;
-        for (const asset of page.assets) {
-          allItems.push({
-            id: `ml_${asset.id}`,
-            assetId: asset.id,
-            uri: asset.uri,
-            name: asset.filename || `IMG_${asset.id}.${asset.mediaType === 'video' ? 'mp4' : 'jpg'}`,
-            category: asset.mediaType === 'video' ? 'video' : 'photo',
-            size: 0,
-            createdAt: asset.creationTime || 0,
-            duration: asset.duration || 0,
-            mimeType: asset.mediaType === 'video' ? 'video/mp4' : 'image/jpeg',
-            thumbBase64: null
-          });
+        const pageAssets = page.assets || [];
+        if (pageAssets.length === 0) break;
+
+        const batchItems = pageAssets.map((asset) => ({
+          id: `ml_${asset.id}`,
+          assetId: asset.id,
+          uri: asset.uri,
+          name: asset.filename || `IMG_${asset.id}.${asset.mediaType === 'video' ? 'mp4' : 'jpg'}`,
+          category: asset.mediaType === 'video' ? 'video' : 'photo',
+          size: 0,
+          createdAt: asset.creationTime || 0,
+          duration: asset.duration || 0,
+          mimeType: asset.mediaType === 'video' ? 'video/mp4' : 'image/jpeg',
+          thumbBase64: null
+        }));
+
+        allItems.push(...batchItems);
+        setLibraryTotal(totalCount || allItems.length);
+        setSyncedCatalog([...allItems]);
+        syncedCatalogRef.current = [...allItems];
+
+        // Gửi từng gói 200 mục lên PC NGAY LẬP TỨC (hiện ảnh sau 0.3 giây, không đợi hết 3000 mục!)
+        if (ws.readyState === 1) {
+          ws.send(
+            JSON.stringify({
+              type: 'device-catalog',
+              append: batchIndex > 0,
+              hasNextPage: false,
+              totalCount: totalCount || allItems.length,
+              items: batchItems.map(({ id, name, category, size, createdAt, duration }) => ({
+                id,
+                name,
+                category,
+                size,
+                createdAt,
+                duration,
+                thumbBase64: null
+              }))
+            })
+          );
         }
+        batchIndex += 1;
+
+        if (!page.endCursor || page.endCursor === cursor) break;
         cursor = page.endCursor;
-        hasMore = page.hasNextPage;
+        hasMore = Boolean(page.hasNextPage);
       }
 
       libraryHasMoreRef.current = false;
-      setLibraryTotal(totalCount || allItems.length);
-      setSyncedCatalog(allItems);
-      syncedCatalogRef.current = allItems;
-
-      // Gửi ngay toàn bộ danh sách lên PC theo từng gói 400 mục nhẹ (chỉ metadata, < 0.5 giây!)
-      const META_BATCH = 400;
-      for (let i = 0; i < allItems.length; i += META_BATCH) {
-        if (ws.readyState !== 1) break;
-        const chunk = allItems.slice(i, i + META_BATCH);
-        ws.send(
-          JSON.stringify({
-            type: 'device-catalog',
-            append: i > 0,
-            hasNextPage: false,
-            totalCount: totalCount || allItems.length,
-            items: chunk.map(({ id, name, category, size, createdAt, duration }) => ({
-              id,
-              name,
-              category,
-              size,
-              createdAt,
-              duration,
-              thumbBase64: null
-            }))
-          })
-        );
-      }
-
       setStatusMsg(`Đã nạp đủ ${allItems.length} ảnh/video! Đang tải ảnh xem trước mới nhất...`);
       loadingLibraryRef.current = false;
 
@@ -1275,7 +1279,8 @@ const styles = StyleSheet.create({
   topHeader: {
     backgroundColor: '#0078d7',
     paddingHorizontal: 18,
-    paddingVertical: 16,
+    paddingTop: Platform.OS === 'android' ? (RNStatusBar.currentHeight || 28) + 12 : 16,
+    paddingBottom: 16,
     flexDirection: 'row',
     justifyContent: 'space-between',
     alignItems: 'center'
