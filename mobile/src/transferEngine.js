@@ -12,7 +12,7 @@ export async function probeLanUrls(lanUrls = []) {
     const cleanUrl = url.replace(/\/$/, '');
     try {
       const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), 1200);
+      const timer = setTimeout(() => controller.abort(), 2200);
       const res = await fetch(`${cleanUrl}/api/ping`, { signal: controller.signal });
       clearTimeout(timer);
       if (res.ok) {
