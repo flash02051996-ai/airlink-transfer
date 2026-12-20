@@ -174,9 +174,13 @@ export default function App() {
           shouldDownloadFromNetwork: false
         });
         const localUri = info.localUri || item.uri;
-        if (localUri && !fileSize && localUri.startsWith('file://')) {
-          const fInfo = await FileSystem.getInfoAsync(localUri);
-          if (fInfo.exists && fInfo.size) fileSize = fInfo.size;
+        if (localUri && !fileSize) {
+          try {
+            const fInfo = await FileSystem.getInfoAsync(localUri);
+            if (fInfo.exists && fInfo.size) fileSize = fInfo.size;
+          } catch {
+            // ignore on content:// if unreadable
+          }
         }
         if (item.category === 'photo' && localUri) {
           const resized = await ImageManipulator.manipulateAsync(
@@ -185,7 +189,7 @@ export default function App() {
             { compress: 0.4, format: ImageManipulator.SaveFormat.JPEG, base64: true }
           );
           thumbBase64 = resized.base64 || null;
-        } else if (item.category === 'video' && localUri && localUri.startsWith('file://')) {
+        } else if (item.category === 'video' && localUri && !localUri.startsWith('ph://')) {
           const { uri: thumbUri } = await VideoThumbnails.getThumbnailAsync(localUri, {
             time: 0,
             quality: 0.2
